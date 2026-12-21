@@ -1,0 +1,50 @@
+# Build environment for a pianobar that runs on most x86-64 Linux systems, see
+# build.sh. The oldest supported C library is the one of this distribution.
+FROM docker.io/library/debian:11
+
+# This release is not supported any more and vanishes from the usual mirrors.
+ARG SNAPSHOT=http://snapshot.debian.org/archive
+ARG DATE=20260901T000000Z
+RUN printf '%s\n' \
+		"deb [check-valid-until=no] $SNAPSHOT/debian/$DATE bullseye main" \
+		"deb [check-valid-until=no] $SNAPSHOT/debian-security/$DATE bullseye-security main" \
+		> /etc/apt/sources.list
+RUN apt-get -o Acquire::Retries=5 update && \
+		apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+		gcc make libc6-dev pkg-config xz-utils \
+		libao-dev libcurl4-openssl-dev libgcrypt20-dev libjson-c-dev \
+		&& rm -rf /var/lib/apt/lists/*
+
+# Only what is needed to play songs. Linked statically, because its library
+# names change with every major version.
+ARG FFMPEG
+COPY ${FFMPEG}.tar.xz /tmp/
+RUN cd /tmp && tar xf ${FFMPEG}.tar.xz && cd ${FFMPEG} && \
+		./configure --prefix=/opt/ffmpeg --enable-static --disable-shared \
+		--disable-everything --disable-autodetect --disable-programs \
+		--disable-doc --disable-debug --disable-x86asm \
+		--disable-avdevice --disable-swscale \
+		--enable-protocol=http,tcp \
+		--enable-demuxer=mov,mp3,aac \
+		--enable-parser=aac,mpegaudio \
+		--enable-decoder=aac,mp3,mp3float \
+		--enable-filter=volume,aformat,aresample && \
+		make -j"$(nproc)" && make install && \
+		cp COPYING.LGPLv2.1 /opt/ffmpeg/ && \
+		cd .. && rm -rf ${FFMPEG}*
+
+# Debian adds version information to libcurl's symbols, which others do not
+# have. Link to a stand-in without it to support both.
+RUN mkdir /opt/curl && cd /opt/curl && \
+		nm -D --defined-only /usr/lib/x86_64-linux-gnu/libcurl.so.4 | \
+		sed -n 's/.* T \(curl_[a-z_0-9]*\).*/void \1 (void) {}/p' > curl.c && \
+		gcc -shared -fPIC -Wl,-soname,libcurl.so.4 -o libcurl.so.4 curl.c
+
+RUN printf '%s\n' '#!/bin/sh' \
+		'export PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig' \
+		'case "$*" in' \
+		'"--libs libcurl") echo /opt/curl/libcurl.so.4 ;;' \
+		'*libav*) exec pkg-config --static "$@" ;;' \
+		'*) exec pkg-config "$@" ;;' \
+		'esac' > /usr/local/bin/portable-pkg-config && \
+		chmod +x /usr/local/bin/portable-pkg-config
