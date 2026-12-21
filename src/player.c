@@ -115,6 +115,11 @@ void BarPlayerReset (player_t * const p) {
 	p->doPause = false;
 	p->songDuration = 0;
 	p->songPlayed = 0;
+	p->seekTo = -1;
+	p->generation = 0;
+	p->prebuffer = false;
+	p->starving = false;
+	p->aoDone = false;
 	p->mode = PLAYER_DEAD;
 	p->buffer = NULL;
 	p->fvolume = NULL;
@@ -130,12 +135,12 @@ void BarPlayerReset (player_t * const p) {
 	p->aoDev = NULL;
 }
 
-/*	Update volume filter
+/*	Update volume filter; aoplayLock must be held
  */
-void BarPlayerSetVolume (player_t * const player) {
+static void setVolume (player_t * const player) {
 	assert (player != NULL);
 
-	if (player->mode != PLAYER_PLAYING) {
+	if (player->fgraph == NULL) {
 		return;
 	}
 
@@ -162,11 +167,25 @@ void BarPlayerSetVolume (player_t * const player) {
 	}
 }
 
+void BarPlayerSetVolume (player_t * const player) {
+	assert (player != NULL);
+
+	if (BarPlayerGetMode (player) != PLAYER_PLAYING) {
+		return;
+	}
+
+	/* the filter graph is replaced when seeking */
+	pthread_mutex_lock (&player->aoplayLock);
+	setVolume (player);
+	pthread_mutex_unlock (&player->aoplayLock);
+}
+
 #define softfail(msg) \
 	printError (player->settings, msg, ret); \
 	return false;
 
 static bool shouldQuit (player_t * const player);
+static bool shouldSeek (player_t * const player);
 
 /*	buffer callback for blocking functions, returns true to abort function
  */
@@ -184,7 +203,7 @@ static bool intCb (void * const data) {
 		player->interrupted = 0;
 		return true;
 	} else {
-		return shouldQuit (player);
+		return shouldQuit (player) || shouldSeek (player);
 	}
 }
 
@@ -198,16 +217,20 @@ static bool openStream (player_t * const player) {
 	/* start download */
 	assert (player->url != NULL);
 	assert (player->buffer == NULL);
-	player->buffer = BarBufferCreate (player->url, player->settings->timeout,
-			player->settings->maxRetry, intCb, player);
-	if (player->buffer == NULL) {
+	BarBuffer_t * const buffer = BarBufferCreate (player->url,
+			player->settings->timeout, player->settings->maxRetry, intCb,
+			player);
+	pthread_mutex_lock (&player->lock);
+	player->buffer = buffer;
+	pthread_mutex_unlock (&player->lock);
+	if (buffer == NULL) {
 		ret = AVERROR (ENOMEM);
 		softfail ("Unable to start download");
 	}
 
 	/* stream setup */
 	player->fctx = avformat_alloc_context ();
-	player->fctx->pb = player->buffer->avio;
+	player->fctx->pb = buffer->avio;
 
 	if ((ret = avformat_open_input (&player->fctx, player->url, NULL, NULL)) < 0) {
 		if (shouldQuit (player)) {
@@ -396,6 +419,15 @@ static bool shouldQuit (player_t * const player) {
 	return ret;
 }
 
+/*	Is there a seek request? Ignored while (re-)opening the stream.
+ */
+static bool shouldSeek (player_t * const player) {
+	pthread_mutex_lock (&player->lock);
+	const bool ret = player->seekTo >= 0 && player->mode == PLAYER_PLAYING;
+	pthread_mutex_unlock (&player->lock);
+	return ret;
+}
+
 static void changeMode (player_t * const player, unsigned int mode) {
 	pthread_mutex_lock (&player->lock);
 	player->mode = mode;
@@ -407,6 +439,139 @@ BarPlayerMode BarPlayerGetMode (player_t * const player) {
 	const BarPlayerMode ret = player->mode;
 	pthread_mutex_unlock (&player->lock);
 	return ret;
+}
+
+/*	Request playback from a different position. If it has not been downloaded
+ *	yet playback continues as soon as it is.
+ *	@param position in seconds
+ *	@param position is relative to the current one
+ *	@return false if there is nothing to seek in
+ */
+bool BarPlayerSeek (player_t * const player, int64_t position,
+		const bool relative) {
+	assert (player != NULL);
+
+	pthread_mutex_lock (&player->lock);
+	const bool ret = player->mode == PLAYER_PLAYING && !player->doQuit &&
+			player->songDuration > 0;
+	if (ret) {
+		if (relative) {
+			position += player->seekTo >= 0 ? player->seekTo :
+					player->songPlayed;
+		}
+		/* the end of the song must be reached by playing it */
+		const int64_t last = (int64_t) player->songDuration - 1;
+		if (position > last) {
+			position = last;
+		}
+		if (position < 0) {
+			position = 0;
+		}
+		player->seekTo = position;
+	}
+	pthread_mutex_unlock (&player->lock);
+
+	if (ret) {
+		/* wake up decoder */
+		pthread_mutex_lock (&player->aoplayLock);
+		pthread_cond_broadcast (&player->aoplayCond);
+		pthread_mutex_unlock (&player->aoplayLock);
+	}
+	return ret;
+}
+
+/*	Get playback position, song duration and the position up to which the song
+ *	has been downloaded in seconds. The latter is an estimate, but not larger
+ *	than the current position if and only if playback is waiting for data.
+ */
+void BarPlayerGetTime (player_t * const player, unsigned int * const played,
+		unsigned int * const duration, unsigned int * const buffered) {
+	assert (player != NULL);
+
+	pthread_mutex_lock (&player->aoplayLock);
+	bool waiting = player->prebuffer || player->starving;
+	pthread_mutex_lock (&player->lock);
+	if (player->seekTo >= 0) {
+		*played = player->seekTo;
+		waiting = true;
+	} else {
+		*played = player->songPlayed;
+	}
+	*duration = player->songDuration;
+	const double progress = player->buffer != NULL ?
+			BarBufferGetProgress (player->buffer) : 0;
+	pthread_mutex_unlock (&player->lock);
+	pthread_mutex_unlock (&player->aoplayLock);
+
+	*buffered = progress * *duration;
+	if (progress >= 1) {
+		/* everything is there, never waits for long */
+		*buffered = *duration;
+	} else if (waiting && *buffered > *played) {
+		*buffered = *played;
+	} else if (!waiting && *buffered <= *played) {
+		*buffered = *played + 1;
+	}
+}
+
+/*	Handle seek request, must be called by decoder thread
+ *	@return 0, 1 if playback is finished already or av error code
+ */
+static int seek (player_t * const player) {
+	const double timeBase = av_q2d (player->st->time_base);
+
+	/* drop everything the ao thread did not play yet */
+	pthread_mutex_lock (&player->aoplayLock);
+	pthread_mutex_lock (&player->lock);
+	const int64_t position = player->seekTo;
+	assert (position >= 0);
+	const int64_t timestamp = position / timeBase;
+	player->seekTo = -1;
+	if (player->aoDone) {
+		pthread_mutex_unlock (&player->lock);
+		pthread_mutex_unlock (&player->aoplayLock);
+		return 1;
+	}
+	player->songPlayed = position;
+	player->lastTimestamp = timestamp;
+	++player->generation;
+	pthread_mutex_unlock (&player->lock);
+	player->prebuffer = true;
+
+	/* there is no way to flush a filter graph */
+	avfilter_graph_free (&player->fgraph);
+	const bool ret = openFilter (player);
+	if (ret) {
+		setVolume (player);
+	}
+	pthread_mutex_unlock (&player->aoplayLock);
+	if (!ret) {
+		return AVERROR_EXTERNAL;
+	}
+
+	/* reading may have been aborted by this request */
+	player->fctx->pb->error = 0;
+	player->fctx->pb->eof_reached = 0;
+	const int seekRet = av_seek_frame (player->fctx, player->streamIdx,
+			timestamp, AVSEEK_FLAG_BACKWARD);
+	if (seekRet < 0 && !shouldSeek (player) && !shouldQuit (player)) {
+		printError (player->settings, "Cannot seek", seekRet);
+	}
+	avcodec_flush_buffers (player->cctx);
+	debugPrint (DEBUG_AUDIO, "decoder seeked to %"PRIi64"s, code %i\n",
+			position, seekRet);
+	return 0;
+}
+
+/*	Nothing left to decode, tell ao thread
+ */
+static void sendEof (player_t * const player) {
+	pthread_mutex_lock (&player->aoplayLock);
+	const int rt = av_buffersrc_add_frame (player->fabuf, NULL);
+	assert (rt == 0);
+	player->prebuffer = false;
+	pthread_cond_broadcast (&player->aoplayCond);
+	pthread_mutex_unlock (&player->aoplayLock);
 }
 
 /*	decode and play stream. returns 0 or av error code.
@@ -424,23 +589,59 @@ static int play (player_t * const player) {
 	AVFrame *frame = NULL;
 	frame = av_frame_alloc ();
 	assert (frame != NULL);
+	player->prebuffer = false;
+	player->starving = false;
+	player->aoDone = false;
 	pthread_t aoplaythread;
 	pthread_create (&aoplaythread, NULL, BarAoPlayThread, player);
 	enum { FILL, DRAIN, DONE } drainMode = FILL;
 	int ret = 0;
 	const double timeBase = av_q2d (player->st->time_base);
-	while (!shouldQuit (player) && drainMode != DONE) {
+	while (!shouldQuit (player)) {
+		if (shouldSeek (player)) {
+			const int seekRet = seek (player);
+			if (seekRet > 0) {
+				break;
+			} else if (seekRet < 0) {
+				ret = seekRet;
+				/* cannot recover, there is no filter graph any more */
+				pthread_mutex_lock (&player->lock);
+				player->doQuit = true;
+				pthread_cond_broadcast (&player->cond);
+				pthread_mutex_unlock (&player->lock);
+				pthread_mutex_lock (&player->aoplayLock);
+				pthread_cond_broadcast (&player->aoplayCond);
+				pthread_mutex_unlock (&player->aoplayLock);
+				break;
+			}
+			drainMode = FILL;
+		}
+
+		if (drainMode == DONE) {
+			/* wait for ao thread, but allow seeking until the very end */
+			pthread_mutex_lock (&player->aoplayLock);
+			while (!player->aoDone && !shouldSeek (player) &&
+					!shouldQuit (player)) {
+				pthread_cond_wait (&player->aoplayCond, &player->aoplayLock);
+			}
+			const bool aoDone = player->aoDone;
+			pthread_mutex_unlock (&player->aoplayLock);
+			if (aoDone) {
+				break;
+			}
+			continue;
+		}
+
 		if (drainMode == FILL) {
 			ret = av_read_frame (player->fctx, pkt);
-			if (ret == AVERROR_EOF) {
+			if (ret < 0 && shouldSeek (player)) {
+				/* aborted */
+				continue;
+			} else if (ret == AVERROR_EOF) {
 				/* enter drain mode */
 				drainMode = DRAIN;
 				avcodec_send_packet (cctx, NULL);
 				debugPrint (DEBUG_AUDIO, "decoder entering drain mode after EOF\n");
-			} else if (pkt->stream_index != player->streamIdx) {
-				/* unused packet */
-				av_packet_unref (pkt);
-				continue;
 			} else if (ret < 0) {
 				/* error, abort */
 				/* mark the EOF, so that BarAoPlayThread can quit*/
@@ -450,30 +651,27 @@ static int play (player_t * const player) {
 				}
 				debugPrint (DEBUG_AUDIO, "av_read_frame failed with code %i (%s), "
 						"sending NULL frame\n", ret, error);
-				pthread_mutex_lock (&player->aoplayLock);
-				const int rt = av_buffersrc_add_frame (player->fabuf, NULL);
-				assert (rt == 0);
-				pthread_cond_broadcast (&player->aoplayCond);
-				pthread_mutex_unlock (&player->aoplayLock);
-				break;
+				sendEof (player);
+				drainMode = DONE;
+				continue;
+			} else if (pkt->stream_index != player->streamIdx) {
+				/* unused packet */
+				av_packet_unref (pkt);
+				continue;
 			} else {
 				/* fill buffer */
 				avcodec_send_packet (cctx, pkt);
 			}
 		}
 
-		while (!shouldQuit (player)) {
+		while (!shouldQuit (player) && !shouldSeek (player)) {
 			ret = avcodec_receive_frame (cctx, frame);
 			if (ret == AVERROR_EOF) {
 				/* done draining */
 				drainMode = DONE;
 				/* mark the EOF*/
 				debugPrint (DEBUG_AUDIO, "receive_frame got EOF, sending NULL frame\n");
-				pthread_mutex_lock (&player->aoplayLock);
-				const int rt = av_buffersrc_add_frame (player->fabuf, NULL);
-				assert (rt == 0);
-				pthread_cond_broadcast (&player->aoplayCond);
-				pthread_mutex_unlock (&player->aoplayLock);
+				sendEof (player);
 				break;
 			} else if (ret != 0) {
 				/* no more output */
@@ -484,27 +682,29 @@ static int play (player_t * const player) {
 			if (frame->pts == (int64_t) AV_NOPTS_VALUE) {
 				frame->pts = 0;
 			}
+			const int64_t pts = frame->pts;
 			pthread_mutex_lock (&player->aoplayLock);
 			ret = av_buffersrc_write_frame (player->fabuf, frame);
 			assert (ret >= 0);
-			pthread_mutex_unlock (&player->aoplayLock);
-			
-			int64_t bufferHealth = 0;
-			do {
-				pthread_mutex_lock (&player->aoplayLock);
-				bufferHealth = timeBase * (double) (frame->pts - player->lastTimestamp);
-				if (bufferHealth > minBufferHealth) {
-					debugPrint (DEBUG_AUDIO, "decoding buffer filled health %"PRIi64" minHealth %"PRIi64"\n",
-							bufferHealth, minBufferHealth);
-					/* Buffer get healthy, resume */
-					pthread_cond_broadcast (&player->aoplayCond);
-					/* Buffer is healthy enough, wait */
-					pthread_cond_wait (&player->aoplayCond, &player->aoplayLock);
-					debugPrint (DEBUG_AUDIO, "ao play signalled it needs more data health %"PRIi64" minHealth %"PRIi64"\n",
-							bufferHealth, minBufferHealth);
+
+			while (true) {
+				const int64_t bufferHealth = timeBase *
+						(double) (pts - player->lastTimestamp);
+				if (bufferHealth <= minBufferHealth || shouldQuit (player) ||
+						shouldSeek (player)) {
+					break;
 				}
-				pthread_mutex_unlock (&player->aoplayLock);
-			} while (bufferHealth > minBufferHealth);
+				debugPrint (DEBUG_AUDIO, "decoding buffer filled health %"PRIi64" minHealth %"PRIi64"\n",
+						bufferHealth, minBufferHealth);
+				/* Buffer get healthy, resume */
+				player->prebuffer = false;
+				pthread_cond_broadcast (&player->aoplayCond);
+				/* Buffer is healthy enough, wait */
+				pthread_cond_wait (&player->aoplayCond, &player->aoplayLock);
+				debugPrint (DEBUG_AUDIO, "ao play signalled it needs more data health %"PRIi64" minHealth %"PRIi64"\n",
+						bufferHealth, minBufferHealth);
+			}
+			pthread_mutex_unlock (&player->aoplayLock);
 		}
 
 		av_packet_unref (pkt);
@@ -520,10 +720,12 @@ static int play (player_t * const player) {
 static void finish (player_t * const player) {
 	ao_close (player->aoDev);
 	player->aoDev = NULL;
+	pthread_mutex_lock (&player->aoplayLock);
 	if (player->fgraph != NULL) {
 		avfilter_graph_free (&player->fgraph);
 		player->fgraph = NULL;
 	}
+	pthread_mutex_unlock (&player->aoplayLock);
 	if (player->cctx != NULL) {
 		avcodec_free_context (&player->cctx);
 		player->cctx = NULL;
@@ -531,8 +733,11 @@ static void finish (player_t * const player) {
 	if (player->fctx != NULL) {
 		avformat_close_input (&player->fctx);
 	}
-	BarBufferDestroy (player->buffer);
+	pthread_mutex_lock (&player->lock);
+	BarBuffer_t * const buffer = player->buffer;
 	player->buffer = NULL;
+	pthread_mutex_unlock (&player->lock);
+	BarBufferDestroy (buffer);
 }
 
 /*	player thread; for every song a new thread is started
@@ -590,9 +795,19 @@ void *BarAoPlayThread (void *data) {
 			timeBaseSt = av_q2d (player->st->time_base);
 	while (!shouldQuit(player)) {
 		pthread_mutex_lock (&player->aoplayLock);
-		ret = av_buffersink_get_frame (player->fbufsink, filteredFrame);
+		if (player->prebuffer && !shouldQuit (player)) {
+			pthread_cond_wait (&player->aoplayCond, &player->aoplayLock);
+			pthread_mutex_unlock (&player->aoplayLock);
+			continue;
+		}
+		/* there is no filter graph if seeking failed */
+		ret = player->fgraph == NULL ? AVERROR_EOF :
+				av_buffersink_get_frame (player->fbufsink, filteredFrame);
 		if (ret == AVERROR_EOF || shouldQuit (player)) {
-			/* we are done here */
+			/* we are done here; must not be delayed, or the decoder could still
+			 * accept a seek request */
+			player->aoDone = true;
+			pthread_cond_broadcast (&player->aoplayCond);
 			pthread_mutex_unlock (&player->aoplayLock);
 			debugPrint (DEBUG_AUDIO, "ao player got EOF, exiting\n");
 			break;
@@ -600,11 +815,14 @@ void *BarAoPlayThread (void *data) {
 			/* wait for more frames */
 			debugPrint (DEBUG_AUDIO, "ao player is waiting for more frames after code %i (%s)\n",
 					ret, av_err2str (ret));
+			player->starving = true;
 			pthread_cond_broadcast (&player->aoplayCond);
 			pthread_cond_wait (&player->aoplayCond, &player->aoplayLock);
 			pthread_mutex_unlock (&player->aoplayLock);
 			continue;
 		}
+		player->starving = false;
+		const unsigned int generation = player->generation;
 		pthread_mutex_unlock (&player->aoplayLock);
 
 		const int numChannels = filteredFrame->ch_layout.nb_channels;
@@ -616,7 +834,9 @@ void *BarAoPlayThread (void *data) {
 		const unsigned int songPlayed = timestamp;
 
 		pthread_mutex_lock (&player->lock);
-		player->songPlayed = songPlayed;
+		if (player->generation == generation) {
+			player->songPlayed = songPlayed;
+		}
 		/* pausing */
 		if (player->doPause) {
 			do {
@@ -632,13 +852,20 @@ void *BarAoPlayThread (void *data) {
 		const int64_t lastTimestamp = timestamp/timeBaseSt;
 		/* notify download thread, we might need more data */
 		pthread_mutex_lock (&player->aoplayLock);
-		player->lastTimestamp = lastTimestamp;
+		/* do not overwrite position if there was a jump in the meantime */
+		if (player->generation == generation) {
+			player->lastTimestamp = lastTimestamp;
+		}
 		pthread_cond_broadcast (&player->aoplayCond);
 		pthread_mutex_unlock (&player->aoplayLock);
 
 		av_frame_unref (filteredFrame);
 	}
 	av_frame_free (&filteredFrame);
+	pthread_mutex_lock (&player->aoplayLock);
+	player->aoDone = true;
+	pthread_cond_broadcast (&player->aoplayCond);
+	pthread_mutex_unlock (&player->aoplayLock);
 	debugPrint (DEBUG_AUDIO, "ao player is done\n");
 
 	return (void *) 0;

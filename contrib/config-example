@@ -38,6 +38,9 @@
 #act_voldown = (
 #act_volup = )
 #act_volreset = ^
+#act_songseekback = <
+#act_songseekforward = >
+#act_songseek = @
 
 # Misc
 #audio_quality = low

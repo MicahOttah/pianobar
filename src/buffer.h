@@ -69,3 +69,4 @@ BarBuffer_t *BarBufferCreate (const char * const url,
 		bool (*shouldAbort) (void *), void * const shouldAbortData);
 void BarBufferDestroy (BarBuffer_t * const b);
 int BarBufferGetError (BarBuffer_t * const b);
+double BarBufferGetProgress (BarBuffer_t * const b);

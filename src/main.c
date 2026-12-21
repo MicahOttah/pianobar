@@ -311,14 +311,10 @@ static void BarMainPlayerCleanup (BarApp_t *app, pthread_t *playerThread) {
 /*	print song duration
  */
 static void BarMainPrintTime (BarApp_t *app) {
-	unsigned int songRemaining;
+	unsigned int songRemaining, songDuration, songPlayed, songBuffered;
 	char sign[2] = {0, 0};
-	player_t * const player = &app->player;
 
-	pthread_mutex_lock (&player->lock);
-	const unsigned int songDuration = player->songDuration;
-	const unsigned int songPlayed = player->songPlayed;
-	pthread_mutex_unlock (&player->lock);
+	BarPlayerGetTime (&app->player, &songPlayed, &songDuration, &songBuffered);
 
 	if (songPlayed <= songDuration) {
 		songRemaining = songDuration - songPlayed;
@@ -330,17 +326,19 @@ static void BarMainPrintTime (BarApp_t *app) {
 	}
 
 	char outstr[512], totalFormatted[16], remainingFormatted[16],
-			elapsedFormatted[16];
+			elapsedFormatted[16], bufferedFormatted[16];
 	const char *vals[] = {totalFormatted, remainingFormatted,
-			elapsedFormatted, sign};
+			elapsedFormatted, sign, bufferedFormatted};
 	snprintf (totalFormatted, sizeof (totalFormatted), "%02u:%02u",
 			songDuration/60, songDuration%60);
 	snprintf (remainingFormatted, sizeof (remainingFormatted), "%02u:%02u",
 			songRemaining/60, songRemaining%60);
 	snprintf (elapsedFormatted, sizeof (elapsedFormatted), "%02u:%02u",
 			songPlayed/60, songPlayed%60);
+	snprintf (bufferedFormatted, sizeof (bufferedFormatted), "%02u:%02u",
+			songBuffered/60, songBuffered%60);
 	BarUiCustomFormat (outstr, sizeof (outstr), app->settings.timeFormat,
-			"tres", vals);
+			"tresb", vals);
 	BarUiMsg (&app->settings, MSG_TIME, "%s\r", outstr);
 }
 

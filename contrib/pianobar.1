@@ -160,6 +160,19 @@ Decrease volume.
 Reset volume.
 
 .TP
+.B act_songseekback = <
+Seek back 10 seconds.
+
+.TP
+.B act_songseekforward = >
+Seek forward 10 seconds. Playback pauses until the new position has been
+downloaded.
+
+.TP
+.B act_songseek = @
+Seek to a position given in seconds or minutes:seconds.
+
+.TP
 .B act_volup = )
 Increase volume.
 
@@ -328,6 +341,10 @@ Station id
 .TP
 .B format_time = %s%r/%t
 Time format.
+
+.B %b
+Position up to which the song has been downloaded. This is an estimate, but not
+larger than %e if playback is waiting for data.
 
 .B %e
 Elapsed time

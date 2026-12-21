@@ -104,6 +104,12 @@ static const BarUiDispatchAction_t dispatchActions[BAR_KS_COUNT] = {
 				"act_volreset"},
 		{'!', BAR_DC_GLOBAL, BarUiActSettings, "change settings",
 				"act_settings"},
+		{'<', BAR_DC_SONG, BarUiActSeekBack, "seek back 10 seconds",
+				"act_songseekback"},
+		{'>', BAR_DC_SONG, BarUiActSeekForward, "seek forward 10 seconds",
+				"act_songseekforward"},
+		{'@', BAR_DC_SONG, BarUiActSeek, "seek to position",
+				"act_songseek"},
 		};
 
 #include <piano.h>

@@ -52,7 +52,8 @@ typedef enum {
 } BarPlayerMode;
 
 typedef struct {
-	/* public attributes protected by mutex */
+	/* public attributes protected by mutex; if both are required lock
+	 * aoplayLock first */
 	pthread_mutex_t lock, aoplayLock;
 	pthread_cond_t cond, aoplayCond; /* broadcast changes to doPause */
 	bool doQuit, doPause;
@@ -60,13 +61,25 @@ typedef struct {
 	/* measured in seconds */
 	unsigned int songDuration;
 	unsigned int songPlayed;
+	/* requested position in seconds or -1 */
+	int64_t seekTo;
+	/* changed (holding both locks) whenever the position jumps */
+	unsigned int generation;
 
 	BarPlayerMode mode;
 
-	/* private attributes _not_ protected by mutex */
-
-	/* song download */
+	/* song download, pointer is protected by lock */
 	BarBuffer_t *buffer;
+
+	/* protected by aoplayLock */
+	/* do not play until there is enough data after seeking */
+	bool prebuffer;
+	/* playback is waiting for data */
+	bool starving;
+	/* BarAoPlayThread exited */
+	bool aoDone;
+
+	/* private attributes _not_ protected by mutex */
 
 	/* libav */
 	AVFilterContext *fvolume;
@@ -96,4 +109,8 @@ void BarPlayerInit (player_t * const p, const BarSettings_t * const settings);
 void BarPlayerReset (player_t * const p);
 void BarPlayerDestroy (player_t * const p);
 BarPlayerMode BarPlayerGetMode (player_t * const player);
+bool BarPlayerSeek (player_t * const player, int64_t position,
+		const bool relative);
+void BarPlayerGetTime (player_t * const player, unsigned int * const played,
+		unsigned int * const duration, unsigned int * const buffered);
 

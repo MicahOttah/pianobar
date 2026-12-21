@@ -385,3 +385,12 @@ int BarBufferGetError (BarBuffer_t * const b) {
 	pthread_mutex_unlock (&b->lock);
 	return ret;
 }
+
+/*	fraction of the file downloaded so far, 0 if its size is unknown
+ */
+double BarBufferGetProgress (BarBuffer_t * const b) {
+	pthread_mutex_lock (&b->lock);
+	const double ret = b->total > 0 ? (double) b->size / (double) b->total : 0;
+	pthread_mutex_unlock (&b->lock);
+	return ret;
+}

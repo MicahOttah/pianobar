@@ -61,4 +61,7 @@ BarUiActCallback(BarUiActVolUp);
 BarUiActCallback(BarUiActManageStation);
 BarUiActCallback(BarUiActVolReset);
 BarUiActCallback(BarUiActSettings);
+BarUiActCallback(BarUiActSeekBack);
+BarUiActCallback(BarUiActSeekForward);
+BarUiActCallback(BarUiActSeek);
 

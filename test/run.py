@@ -21,6 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 BINARY = str(HERE / "player_test")
 SONG_SECONDS = 60
+BYTES_PER_SECOND = 44100 * 2 * 2
 OK, SOFTFAIL = 0, 2
 
 
@@ -39,6 +40,8 @@ class Handler(BaseHTTPRequestHandler):
         if mode == "missing":
             self.send_error(404)
             return
+        if mode.startswith("gate"):
+            gate = self.server.gates[mode]
         if mode == "hang":
             time.sleep(8)
             return
@@ -67,7 +70,12 @@ class Handler(BaseHTTPRequestHandler):
         elif mode == "stall":
             body = body[:third]
         try:
-            if mode == "slow":
+            if mode.startswith("gate"):
+                self.wfile.write(body[:third])
+                self.wfile.flush()
+                gate.wait(20)
+                self.wfile.write(body[third:])
+            elif mode == "slow":
                 step = len(data) // 20
                 for pos in range(0, len(body), step):
                     self.wfile.write(body[pos : pos + step])
@@ -94,7 +102,9 @@ class PlayerTest(unittest.TestCase):
             subprocess.run(
                 ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                  f"aevalsrc=0.3*sin(2*PI*t*(200+5*t))|0.3*sin(2*PI*t*300):d={SONG_SECONDS}",
-                 "-c:a", "aac", "-b:a", "64k", *flags, str(tmp / name)],
+                 "-c:a", "aac", "-b:a", "64k",
+                 # decodes to random noise, which cannot be compared
+                 "-aac_pns", "0", *flags, str(tmp / name)],
                 check=True,
             )
             files[name] = (tmp / name).read_bytes()
@@ -105,6 +115,7 @@ class PlayerTest(unittest.TestCase):
         cls.server.block_on_close = False
         cls.server.files = files
         cls.server.requests = {}
+        cls.server.gates = {}
         cls.server.count_lock = threading.Lock()
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         # every scenario has its own server mode, so run all of them at once
@@ -170,12 +181,13 @@ class PlayerTest(unittest.TestCase):
             "seconds": float(match[2]) if match else None,
             "first": first,
             "bytes": len(pcm),
+            "pcm": bytes(pcm),
             "md5": hashlib.md5(pcm).hexdigest(),
             "exit": proc.returncode,
             "out": out,
         }
         if os.environ.get("VERBOSE"):
-            print(name, {k: v for k, v in result.items() if k != "out"})
+            print(name, {k: v for k, v in result.items() if k not in ("out", "pcm")})
         return result
 
     def check_complete(self, name):
@@ -235,6 +247,238 @@ class PlayerTest(unittest.TestCase):
         result = self.results["stallintr"]
         self.assertEqual(result["code"], OK, result["out"])
         self.assertLess(result["seconds"], 0.5)
+
+
+    # -- seeking ---------------------------------------------------------
+
+    def live(self, mode):
+        player = LivePlayer(self, mode)
+        self.addCleanup(player.close)
+        return player
+
+    def check_tail(self, pcm, position):
+        """pcm must be the song from position to its very end."""
+        self.assertAlmostEqual(
+            len(pcm) / BYTES_PER_SECOND, SONG_SECONDS - position, delta=0.1
+        )
+        # the decoder needs a moment to be in sync with the reference again
+        size = int((SONG_SECONDS - position - 0.2) * 44100) * 4
+        self.assertEqual(
+            hashlib.md5(pcm[-size:]).hexdigest(),
+            hashlib.md5(self.results["normal"]["pcm"][-size:]).hexdigest(),
+        )
+
+    def test_seek_forward_and_back(self):
+        player = self.live("seekboth")
+        player.read(2)
+        self.assertEqual(player.command("seek 40"), "seek=1")
+        player.settle()
+        player.read(3)
+        self.assertIn(player.time()[0], (42, 43))
+        player.command("seek 10")
+        player.settle()
+        self.check_tail(player.rest(), 10)
+        self.assertEqual(self.server.requests["seekboth"], 1)
+
+    def test_seek_relative_accumulates(self):
+        player = self.live("seekrel")
+        player.read(2)
+        for _ in range(3):
+            player.command("skip 10")
+        player.settle()
+        position = player.time()[0]
+        self.assertIn(position, (31, 32, 33))
+        player.command("skip -100")
+        player.settle()
+        self.assertEqual(player.time()[0], 0)
+
+    def test_seek_back_when_download_and_decoder_are_done(self):
+        player = self.live("seekend")
+        player.read(58)
+        player.command("seek 30")
+        player.settle()
+        self.check_tail(player.rest(), 30)
+
+    def test_seek_commands(self):
+        player = self.live("seekkeys")
+        player.read(1)
+        # nothing is played after pausing, so positions are exact
+        player.command("pause 1")
+        player.settle()
+        for keys, position in (
+            ("@50", 50), ("@0:20", 20), (">", 30), ("<", 20), ("@", 20),
+            ("@1:2:3x", 59), ("<", 49), ("@:", 49),
+        ):
+            player.command(f"keys {keys}")
+            self.assertEqual(player.time()[0], position, keys)
+        player.command("pause 0")
+        self.check_tail(player.rest(), 49)
+
+    def test_seek_beyond_end(self):
+        player = self.live("seekbeyond")
+        player.read(1)
+        player.command("seek 1000")
+        player.settle()
+        # settle() may have dropped some of the last second already
+        pcm = player.rest()
+        self.assertGreater(len(pcm), BYTES_PER_SECOND // 2)
+        self.assertLess(len(pcm), BYTES_PER_SECOND * 1.1)
+        size = BYTES_PER_SECOND // 2
+        self.assertEqual(pcm[-size:], self.results["normal"]["pcm"][-size:])
+
+    def test_seek_waits_for_download(self):
+        player = self.live("gatewait")
+        player.read(2)
+        played, duration, buffered = player.time()
+        self.assertEqual(duration, SONG_SECONDS)
+        self.assertGreater(buffered, played)
+        self.assertLess(buffered, 25)
+        player.command("seek 40")
+        player.settle()
+        # at most the audio frame that was being written
+        self.assertLess(len(player.read(1, timeout=0.2)), 16384)
+        self.assertEqual(player.read(1, timeout=0.5), b"")
+        played, _, buffered = player.time()
+        self.assertEqual(played, 40)
+        self.assertLessEqual(buffered, played)
+        player.gate.set()
+        self.check_tail(player.rest(), 40)
+        self.assertEqual(self.server.requests["gatewait"], 1)
+
+    def test_latest_seek_wins_while_waiting(self):
+        player = self.live("gatelatest")
+        player.read(2)
+        for position in (50, 40, 5):
+            player.command(f"seek {position}")
+            player.settle()
+        # available already
+        self.assertEqual(len(player.read(2)), 2 * BYTES_PER_SECOND)
+        self.assertGreater(player.time()[2], player.time()[0])
+        player.gate.set()
+
+    def test_skip_song_while_waiting(self):
+        player = self.live("gatequit")
+        player.read(2)
+        player.command("seek 40")
+        player.settle()
+        player.send("quit")
+        player.rest()
+        self.assertLess(player.seconds, 0.5)
+        self.assertEqual(player.code, OK)
+
+    def test_seek_while_paused(self):
+        player = self.live("seekpause")
+        player.read(2)
+        player.command("pause 1")
+        player.settle()
+        player.command("seek 30")
+        player.settle()
+        self.assertEqual(player.read(1, timeout=0.3), b"")
+        self.assertEqual(player.time()[0], 30)
+        player.command("pause 0")
+        self.check_tail(player.rest(), 30)
+
+    def test_volume_is_kept(self):
+        player = self.live("seekvolume")
+        player.read(1)
+        player.command("volume -100")
+        player.command("seek 30")
+        player.settle()
+        self.assertEqual(max(player.read(2)[-1000:]), 0)
+
+    def test_many_seeks(self):
+        """Try to provoke deadlocks, especially close to the end."""
+        player = self.live("seekmany")
+        player.read(1)
+        for i in range(300):
+            player.command(f"seek {(i * 37) % 61}")
+            if i % 3 == 0:
+                player.read(0.5, timeout=0.05)
+        player.command("seek 59")
+        player.settle()
+        player.rest()
+        self.assertEqual(player.code, OK)
+
+
+class LivePlayer:
+    """Player controlled by commands. Audio is only played when reading it."""
+
+    def __init__(self, test, mode):
+        self.test = test
+        server = test.server
+        self.gate = server.gates.setdefault(mode, threading.Event())
+        pipe = Path(test.tmp.name) / f"{mode}.pipe"
+        os.mkfifo(pipe)
+        self.fd = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        env = {**os.environ, "XDG_CONFIG_HOME": test.tmp.name, "no_proxy": "*"}
+        self.proc = subprocess.Popen(
+            [BINARY, f"http://127.0.0.1:{server.server_address[1]}/{mode}/start.m4a",
+             str(pipe), "stdin"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True,
+        )
+        self.code = self.seconds = None
+
+    def close(self):
+        self.gate.set()
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.communicate()
+        os.close(self.fd)
+
+    def send(self, line):
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def command(self, line):
+        self.send(line)
+        while True:
+            reply = self.proc.stdout.readline()
+            if not reply or re.match(r"(seek|skip|paused|volume|time|keys)=", reply):
+                return reply.strip()
+
+    def time(self):
+        return tuple(map(int, self.command("time")[5:].split("/")))
+
+    def read(self, seconds, timeout=10):
+        """Read audio, returns less if there is none for timeout seconds."""
+        want = int(seconds * 44100) * 4
+        data = bytearray()
+        last = time.monotonic()
+        while len(data) < want and time.monotonic() - last < timeout:
+            try:
+                chunk = os.read(self.fd, min(want - len(data), 1 << 16))
+            except BlockingIOError:
+                chunk = b""
+            if chunk:
+                data += chunk
+                last = time.monotonic()
+            else:
+                if self.proc.poll() is not None:
+                    break
+                time.sleep(0.002)
+        return bytes(data)
+
+    def settle(self):
+        """Drop audio from before the last command, which is still in the pipe
+        or blocked writing to it."""
+        time.sleep(0.15)
+        try:
+            pending = 1 << 16
+            while pending > 0:
+                pending -= len(os.read(self.fd, pending)) or pending
+        except BlockingIOError:
+            pass
+
+    def rest(self):
+        """Play until the end."""
+        self.proc.stdin.close()
+        data = self.read(SONG_SECONDS * 2)
+        out = self.proc.stdout.read()
+        self.proc.wait(5)
+        self.proc.stdin = None
+        match = re.search(r"result=(\d+) seconds=([\d.]+)", out)
+        self.code, self.seconds = int(match[1]), float(match[2])
+        return data
 
 
 if __name__ == "__main__":

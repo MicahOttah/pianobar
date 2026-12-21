@@ -453,6 +453,42 @@ BarUiActCallback(BarUiActTogglePause) {
 	pthread_mutex_unlock (&app->player.lock);
 }
 
+#define SEEK_SECONDS 10
+
+/*	seek back
+ */
+BarUiActCallback(BarUiActSeekBack) {
+	BarPlayerSeek (&app->player, -SEEK_SECONDS, true);
+}
+
+/*	seek forward
+ */
+BarUiActCallback(BarUiActSeekForward) {
+	BarPlayerSeek (&app->player, SEEK_SECONDS, true);
+}
+
+/*	seek to position entered by user, seconds or minutes:seconds
+ */
+BarUiActCallback(BarUiActSeek) {
+	char buf[16];
+
+	BarUiMsg (&app->settings, MSG_QUESTION, "Seek to: ");
+	if (BarReadline (buf, sizeof (buf), "0123456789:", &app->input,
+			BAR_RL_DEFAULT, -1) == 0) {
+		return;
+	}
+
+	unsigned int minutes = 0, seconds = 0;
+	const bool valid = strchr (buf, ':') != NULL ?
+			sscanf (buf, "%5u:%5u", &minutes, &seconds) == 2 :
+			sscanf (buf, "%5u", &seconds) == 1;
+	if (!valid) {
+		BarUiMsg (&app->settings, MSG_ERR, "Invalid position.\n");
+		return;
+	}
+	BarPlayerSeek (&app->player, (int64_t) minutes*60 + seconds, false);
+}
+
 /*	rename current station
  */
 BarUiActCallback(BarUiActRenameStation) {
