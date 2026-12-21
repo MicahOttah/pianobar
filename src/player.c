@@ -121,6 +121,7 @@ void BarPlayerReset (player_t * const p) {
 	p->starving = false;
 	p->aoDone = false;
 	p->mode = PLAYER_DEAD;
+	p->format[0] = '\0';
 	p->buffer = NULL;
 	p->fvolume = NULL;
 	p->fgraph = NULL;
@@ -514,6 +515,70 @@ void BarPlayerGetTime (player_t * const player, unsigned int * const played,
 	}
 }
 
+/*	Get codec, bitrate, sample rate and channels of the current song, separated
+ *	by comma. Empty if they are not known yet.
+ */
+void BarPlayerGetFormat (player_t * const player, char * const ret,
+		const size_t size) {
+	assert (player != NULL);
+
+	pthread_mutex_lock (&player->lock);
+	snprintf (ret, size, "%s", player->format);
+	pthread_mutex_unlock (&player->lock);
+}
+
+/*	Describe the audio stream. The file may claim something else than what the
+ *	decoder finds, so this needs a decoded frame.
+ */
+static void setFormat (player_t * const player, const AVFrame * const frame) {
+	const AVCodecContext * const cctx = player->cctx;
+	const char *codec = NULL;
+	char name[24], bitrate[24] = "", channels[24];
+
+	if (cctx->codec_id == AV_CODEC_ID_AAC) {
+		/* HE-AAC or HE-AACv2, the others are just AAC */
+		codec = avcodec_profile_name (cctx->codec_id, cctx->profile);
+		if (codec == NULL || strncmp (codec, "HE-", 3) != 0) {
+			codec = "AAC";
+		}
+	} else {
+		codec = avcodec_get_name (cctx->codec_id);
+	}
+	snprintf (name, sizeof (name), "%s", codec);
+	if (cctx->codec_id == AV_CODEC_ID_MP3) {
+		strcpy (name, "MP3");
+	}
+
+	int64_t bps = player->st->codecpar->bit_rate;
+	if (bps <= 0) {
+		bps = player->fctx->bit_rate;
+	}
+	if (bps > 0) {
+		snprintf (bitrate, sizeof (bitrate), ", %i kbps",
+				(int) ((bps + 500) / 1000));
+	}
+
+	switch (frame->ch_layout.nb_channels) {
+		case 1:
+			strcpy (channels, "mono");
+			break;
+
+		case 2:
+			strcpy (channels, "stereo");
+			break;
+
+		default:
+			snprintf (channels, sizeof (channels), "%i channels",
+					frame->ch_layout.nb_channels);
+			break;
+	}
+
+	pthread_mutex_lock (&player->lock);
+	snprintf (player->format, sizeof (player->format), "%s%s, %g kHz, %s", name,
+			bitrate, frame->sample_rate / 1000.0, channels);
+	pthread_mutex_unlock (&player->lock);
+}
+
 /*	Handle seek request, must be called by decoder thread
  *	@return 0, 1 if playback is finished already or av error code
  */
@@ -596,6 +661,7 @@ static int play (player_t * const player) {
 	pthread_create (&aoplaythread, NULL, BarAoPlayThread, player);
 	enum { FILL, DRAIN, DONE } drainMode = FILL;
 	int ret = 0;
+	bool formatKnown = false;
 	const double timeBase = av_q2d (player->st->time_base);
 	while (!shouldQuit (player)) {
 		if (shouldSeek (player)) {
@@ -676,6 +742,11 @@ static int play (player_t * const player) {
 			} else if (ret != 0) {
 				/* no more output */
 				break;
+			}
+
+			if (!formatKnown) {
+				setFormat (player, frame);
+				formatKnown = true;
 			}
 
 			/* XXX: suppresses warning from resample filter */

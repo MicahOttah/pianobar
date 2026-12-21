@@ -326,9 +326,9 @@ static void BarMainPrintTime (BarApp_t *app) {
 	}
 
 	char outstr[512], totalFormatted[16], remainingFormatted[16],
-			elapsedFormatted[16], bufferedFormatted[16];
+			elapsedFormatted[16], bufferedFormatted[16], format[64];
 	const char *vals[] = {totalFormatted, remainingFormatted,
-			elapsedFormatted, sign, bufferedFormatted};
+			elapsedFormatted, sign, bufferedFormatted, format};
 	snprintf (totalFormatted, sizeof (totalFormatted), "%02u:%02u",
 			songDuration/60, songDuration%60);
 	snprintf (remainingFormatted, sizeof (remainingFormatted), "%02u:%02u",
@@ -337,8 +337,9 @@ static void BarMainPrintTime (BarApp_t *app) {
 			songPlayed/60, songPlayed%60);
 	snprintf (bufferedFormatted, sizeof (bufferedFormatted), "%02u:%02u",
 			songBuffered/60, songBuffered%60);
+	BarPlayerGetFormat (&app->player, format, sizeof (format));
 	BarUiCustomFormat (outstr, sizeof (outstr), app->settings.timeFormat,
-			"tresb", vals);
+			"tresbf", vals);
 	BarUiMsg (&app->settings, MSG_TIME, "%s\r", outstr);
 }
 

@@ -68,6 +68,9 @@ typedef struct {
 
 	BarPlayerMode mode;
 
+	/* description of the audio stream, empty until decoding starts */
+	char format[64];
+
 	/* song download, pointer is protected by lock */
 	BarBuffer_t *buffer;
 
@@ -113,4 +116,6 @@ bool BarPlayerSeek (player_t * const player, int64_t position,
 		const bool relative);
 void BarPlayerGetTime (player_t * const player, unsigned int * const played,
 		unsigned int * const duration, unsigned int * const buffered);
+void BarPlayerGetFormat (player_t * const player, char * const ret,
+		const size_t size);
 

@@ -127,6 +127,9 @@ int main (int argc, char **argv) {
 
 	void *ret;
 	pthread_join (thread, &ret);
+	char format[64];
+	BarPlayerGetFormat (&app.player, format, sizeof (format));
+	printf ("\nformat=%s\n", format);
 	printf ("\nresult=%d seconds=%.2f played=%u duration=%u\n",
 			(int) (intptr_t) ret, now () - start, app.player.songPlayed,
 			app.player.songDuration);

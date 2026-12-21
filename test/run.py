@@ -108,6 +108,26 @@ class PlayerTest(unittest.TestCase):
                 check=True,
             )
             files[name] = (tmp / name).read_bytes()
+        for name, options in (
+            ("mono.m4a", ["-ac", "1", "-c:a", "aac", "-b:a", "48k"]),
+            ("song.mp3", ["-c:a", "libmp3lame", "-b:a", "128k"]),
+        ):
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(tmp / "start.m4a"), *options,
+                 str(tmp / name)],
+                check=True,
+            )
+            files[name] = (tmp / name).read_bytes()
+        # Pandora sometimes sends AAC as MP3
+        files["mp4.mp3"] = files["start.m4a"]
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(tmp / "start.m4a"), "-c", "copy",
+             "-f", "adts", "-write_id3v2", "1", "-metadata", "title=Song",
+             str(tmp / "aac.mp3")],
+            check=True,
+        )
+        files["aac.mp3"] = (tmp / "aac.mp3").read_bytes()
+        assert files["aac.mp3"].startswith(b"ID3")
         assert files["start.m4a"].index(b"moov") < files["start.m4a"].index(b"mdat")
         assert files["end.m4a"].index(b"moov") > files["end.m4a"].index(b"mdat")
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -122,6 +142,10 @@ class PlayerTest(unittest.TestCase):
         jobs = {
             "normal": ("normal/start.m4a",),
             "end": ("endindex/end.m4a",),
+            "mono": ("mono/mono.m4a",),
+            "mp3": ("mp3/song.mp3",),
+            "mp4asmp3": ("mp4asmp3/mp4.mp3",),
+            "aacasmp3": ("aacasmp3/aac.mp3",),
             "slow": ("slow/start.m4a",),
             "nolength": ("nolength/start.m4a",),
             "drop": ("drop/start.m4a",),
@@ -201,6 +225,21 @@ class PlayerTest(unittest.TestCase):
         seconds = self.results["normal"]["bytes"] / (44100 * 2 * 2)
         self.assertAlmostEqual(seconds, SONG_SECONDS, delta=0.2)
         self.assertEqual(self.server.requests["normal"], 1)
+
+    def test_format(self):
+        for name, expected, channels in (
+            ("normal", r"AAC, \d+ kbps, 44\.1 kHz, stereo", 2),
+            ("mono", r"AAC, \d+ kbps, 44\.1 kHz, mono", 1),
+            ("mp3", r"MP3, 128 kbps, 44\.1 kHz, stereo", 2),
+            ("mp4asmp3", r"AAC, \d+ kbps, 44\.1 kHz, stereo", 2),
+            ("aacasmp3", r"AAC, \d+ kbps, 44\.1 kHz, stereo", 2),
+        ):
+            result = self.results[name]
+            self.assertEqual((result["exit"], result["code"]), (0, OK), result["out"])
+            self.assertRegex(result["out"], rf"(?m)^format={expected}$")
+            seconds = result["bytes"] / (44100 * 2 * channels)
+            self.assertAlmostEqual(seconds, SONG_SECONDS, delta=0.2)
+        self.assertRegex(self.results["missing"]["out"], r"(?m)^format=$")
 
     def test_index_at_end(self):
         self.check_complete("end")
