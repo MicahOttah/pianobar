@@ -23,9 +23,11 @@ THE SOFTWARE.
 
 /* receive/play audio stream.
  *
- * There are two threads involved here:
+ * There are three threads involved here:
+ * Download thread (see buffer.c)
+ * 		Fetches the entire song into memory
  * BarPlayerThread
- * 		Sets up the stream and fetches the data into a ffmpeg buffersrc
+ * 		Sets up the stream and decodes the data into a ffmpeg buffersrc
  * BarAoPlayThread
  * 		Reads data from the filter chain’s sink and hands it over to libao for
  * 		playback.
@@ -114,6 +116,7 @@ void BarPlayerReset (player_t * const p) {
 	p->songDuration = 0;
 	p->songPlayed = 0;
 	p->mode = PLAYER_DEAD;
+	p->buffer = NULL;
 	p->fvolume = NULL;
 	p->fgraph = NULL;
 	p->fctx = NULL;
@@ -163,9 +166,11 @@ void BarPlayerSetVolume (player_t * const player) {
 	printError (player->settings, msg, ret); \
 	return false;
 
-/*	ffmpeg callback for blocking functions, returns 1 to abort function
+static bool shouldQuit (player_t * const player);
+
+/*	buffer callback for blocking functions, returns true to abort function
  */
-static int intCb (void * const data) {
+static bool intCb (void * const data) {
 	player_t * const player = data;
 	assert (player != NULL);
 	if (player->interrupted > 1) {
@@ -173,13 +178,13 @@ static int intCb (void * const data) {
 		pthread_mutex_lock (&player->lock);
 		player->doQuit = true;
 		pthread_mutex_unlock (&player->lock);
-		return 1;
+		return true;
 	} else if (player->interrupted != 0) {
 		/* the request is retried with the same player context */
 		player->interrupted = 0;
-		return 1;
+		return true;
 	} else {
-		return 0;
+		return shouldQuit (player);
 	}
 }
 
@@ -190,25 +195,31 @@ static bool openStream (player_t * const player) {
 
 	int ret;
 
+	/* start download */
+	assert (player->url != NULL);
+	assert (player->buffer == NULL);
+	player->buffer = BarBufferCreate (player->url, player->settings->timeout,
+			player->settings->maxRetry, intCb, player);
+	if (player->buffer == NULL) {
+		ret = AVERROR (ENOMEM);
+		softfail ("Unable to start download");
+	}
+
 	/* stream setup */
 	player->fctx = avformat_alloc_context ();
-	player->fctx->interrupt_callback.callback = intCb;
-	player->fctx->interrupt_callback.opaque = player;
+	player->fctx->pb = player->buffer->avio;
 
-	/* in microseconds */
-	unsigned long int timeout = player->settings->timeout*1000000;
-	char timeoutStr[16];
-	ret = snprintf (timeoutStr, sizeof (timeoutStr), "%lu", timeout);
-	assert (ret < sizeof (timeoutStr));
-	AVDictionary *options = NULL;
-	av_dict_set (&options, "timeout", timeoutStr, 0);
-
-	assert (player->url != NULL);
-	if ((ret = avformat_open_input (&player->fctx, player->url, NULL, &options)) < 0) {
+	if ((ret = avformat_open_input (&player->fctx, player->url, NULL, NULL)) < 0) {
+		if (shouldQuit (player)) {
+			return false;
+		}
 		softfail ("Unable to open audio file");
 	}
 
 	if ((ret = avformat_find_stream_info (player->fctx, NULL)) < 0) {
+		if (shouldQuit (player)) {
+			return false;
+		}
 		softfail ("find_stream_info");
 	}
 
@@ -520,6 +531,8 @@ static void finish (player_t * const player) {
 	if (player->fctx != NULL) {
 		avformat_close_input (&player->fctx);
 	}
+	BarBufferDestroy (player->buffer);
+	player->buffer = NULL;
 }
 
 /*	player thread; for every song a new thread is started
@@ -542,14 +555,17 @@ void *BarPlayerThread (void *data) {
 				const int ret = play (player);
 				retry = (ret == AVERROR_INVALIDDATA ||
 						 ret == -ECONNRESET) &&
-						!player->interrupted;
+						!player->interrupted &&
+						/* the download has been retried already */
+						BarBufferGetError (player->buffer) == 0;
 			} else {
 				/* filter missing or audio device busy */
 				pret = PLAYER_RET_HARDFAIL;
 			}
 		} else {
-			/* stream not found */
-			pret = PLAYER_RET_SOFTFAIL;
+			/* stream not found, unless the user skipped this song */
+			pret = shouldQuit (player) ? PLAYER_RET_OK :
+					PLAYER_RET_SOFTFAIL;
 		}
 		changeMode (player, PLAYER_WAITING);
 		finish (player);

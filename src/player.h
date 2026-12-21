@@ -37,6 +37,7 @@ THE SOFTWARE.
 #include <libavcodec/avcodec.h>
 #include <piano.h>
 
+#include "buffer.h"
 #include "settings.h"
 
 typedef enum {
@@ -63,6 +64,9 @@ typedef struct {
 	BarPlayerMode mode;
 
 	/* private attributes _not_ protected by mutex */
+
+	/* song download */
+	BarBuffer_t *buffer;
 
 	/* libav */
 	AVFilterContext *fvolume;

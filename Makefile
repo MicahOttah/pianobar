@@ -25,6 +25,7 @@ endif
 PIANOBAR_DIR:=src
 PIANOBAR_SRC:=\
 		${PIANOBAR_DIR}/main.c \
+		${PIANOBAR_DIR}/buffer.c \
 		${PIANOBAR_DIR}/debug.c \
 		${PIANOBAR_DIR}/player.c \
 		${PIANOBAR_DIR}/settings.c \
@@ -114,10 +115,18 @@ libpiano.so.0: ${LIBPIANO_RELOBJ} ${LIBPIANO_OBJ}
 	${SILENTECHO} "    CC  $< (PIC)"
 	${SILENTCMD}${CC} -c -fPIC -o $@ ${ALL_CFLAGS} -MMD -MF $*.d -MP $<
 
+# play a song from a local server, requires python3 and ffmpeg
+test/player_test: test/player_test.c $(filter-out ${PIANOBAR_DIR}/main.o,${PIANOBAR_OBJ}) ${LIBPIANO_OBJ}
+	${SILENTECHO} "  LINK  $@"
+	${SILENTCMD}${CC} -o $@ ${ALL_CFLAGS} $^ ${ALL_LDFLAGS}
+
+test: test/player_test
+	python3 test/run.py
+
 clean:
 	${SILENTECHO} " CLEAN"
 	${SILENTCMD}${RM} ${PIANOBAR_OBJ} ${LIBPIANO_OBJ} \
-			${LIBPIANO_RELOBJ} pianobar libpiano.so* \
+			${LIBPIANO_RELOBJ} pianobar test/player_test libpiano.so* \
 			libpiano.a $(PIANOBAR_SRC:.c=.d) $(LIBPIANO_SRC:.c=.d)
 
 all: pianobar
